@@ -16,6 +16,17 @@
 */
 #import "FloatingButtonWindow.h"
 
+static const CGFloat kFloatingButtonSize = 50.0;
+static const CGFloat kHandleWidth = 15.0;
+static const CGFloat kHandleHeight = 50.0;
+static const CGFloat kOverlayEdgePadding = 4.0;
+
+@class FloatingButtonWindow;
+
+@interface ImmortalizerOverlayViewController : UIViewController
+@property (nonatomic, weak) FloatingButtonWindow *overlayWindow;
+@end
+
 @interface FloatingButtonWindow ()
 @property (nonatomic, strong) UIButton *floatingButton;
 @property (nonatomic, strong) UIView *handleView;
@@ -24,12 +35,82 @@
 @property (nonatomic, strong) AVAudioPlayer *audioPlayer;
 @property (nonatomic, strong) NSTimer *timer;
 @property (nonatomic, strong) NSTimer *dockTimer;
+@property (nonatomic, assign) BOOL dockedOnLeft;
+@property (nonatomic, assign) CGFloat relativeY;
+@property (nonatomic, assign) BOOL isDragging;
+@property (nonatomic, assign) CGPoint dragStartCenter;
+@property (nonatomic, assign) NSUInteger animationGeneration;
+@property (nonatomic, assign) BOOL didShowLaunchToast;
+@property (nonatomic, assign) BOOL attachRetryScheduled;
+@property (nonatomic, assign) NSInteger attachRetryCount;
+@property (nonatomic, assign) CGRect lastSyncedBounds;
+@property (nonatomic, assign) UIEdgeInsets lastSafeAreaInsets;
+- (void)syncToSceneBounds;
+- (void)restoreOverlayPosition;
+- (void)handleSceneGeometryChange;
+- (void)undockButtonAnimated:(BOOL)animated;
+@end
+
+@implementation ImmortalizerOverlayViewController
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self.overlayWindow handleSceneGeometryChange];
+}
+
+- (void)viewSafeAreaInsetsDidChange {
+    [super viewSafeAreaInsetsDidChange];
+    [self.overlayWindow handleSceneGeometryChange];
+}
+
+- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    FloatingButtonWindow *overlayWindow = self.overlayWindow;
+    [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+        [overlayWindow syncToSceneBounds];
+        [overlayWindow restoreOverlayPosition];
+    } completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+        [overlayWindow syncToSceneBounds];
+        [overlayWindow restoreOverlayPosition];
+    }];
+}
+
 @end
 
 static void vibrateDevice() {
     UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleHeavy];
     [feedback prepare];
     [feedback impactOccurred];
+}
+
+static BOOL IsOverlayWindow(UIWindow *window) {
+    return window && [NSStringFromClass(window.class) isEqualToString:@"FloatingButtonWindow"];
+}
+
+static NSArray<UIWindow *> *AllApplicationWindows(void) {
+    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+    NSHashTable<UIWindow *> *seen = [NSHashTable weakObjectsHashTable];
+
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) {
+            continue;
+        }
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if (window && ![seen containsObject:window]) {
+                [seen addObject:window];
+                [windows addObject:window];
+            }
+        }
+    }
+
+    for (UIWindow *window in UIApplication.sharedApplication.windows) {
+        if (window && ![seen containsObject:window]) {
+            [seen addObject:window];
+            [windows addObject:window];
+        }
+    }
+
+    return windows;
 }
 
 @implementation FloatingButtonWindow
@@ -47,35 +128,322 @@ static void vibrateDevice() {
     self = [super initWithFrame:UIScreen.mainScreen.bounds];
     if (self) {
         self.isImmortalized = [[NSUserDefaults standardUserDefaults] boolForKey:@"immortalized"];
+        self.dockedOnLeft = NO;
+        self.relativeY = 0.28;
         [self setupWindow];
-        [self updateAndShowToast];
         [self setupButton];
         [self setupHandle];
+        [self registerOverlayObservers];
+        [self captureRelativePosition];
     }
     return self;
 }
 
-- (void)setupWindow {
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)registerOverlayObservers {
+    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+    [center addObserver:self selector:@selector(handleSceneLifecycle:) name:UISceneDidActivateNotification object:nil];
+    [center addObserver:self selector:@selector(handleSceneLifecycle:) name:UISceneWillEnterForegroundNotification object:nil];
+    [center addObserver:self selector:@selector(handleSceneLifecycle:) name:UISceneWillConnectNotification object:nil];
+    [center addObserver:self selector:@selector(handleSceneGeometryChange) name:UIDeviceOrientationDidChangeNotification object:nil];
+}
+
+- (UIWindowScene *)preferredForegroundScene {
+    UIWindowScene *inactiveScene = nil;
+    UIWindowScene *fallbackScene = nil;
+
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if ([scene isKindOfClass:[UIWindowScene class]]) {
-            self.windowScene = (UIWindowScene *)scene;
+        if (![scene isKindOfClass:[UIWindowScene class]]) {
+            continue;
+        }
+
+        UIWindowScene *windowScene = (UIWindowScene *)scene;
+        if (windowScene.activationState == UISceneActivationStateForegroundActive) {
+            return windowScene;
+        }
+        if (!inactiveScene && windowScene.activationState == UISceneActivationStateForegroundInactive) {
+            inactiveScene = windowScene;
+        }
+        if (!fallbackScene) {
+            fallbackScene = windowScene;
+        }
+    }
+
+    return inactiveScene ?: fallbackScene;
+}
+
+- (BOOL)anotherOverlayExists {
+    for (UIWindow *window in AllApplicationWindows()) {
+        if (window != self && IsOverlayWindow(window) && !window.hidden) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (void)hideDuplicateOverlaysIfNeeded {
+    NSArray<UIWindow *> *windows = AllApplicationWindows();
+    UIWindow *keeper = nil;
+
+    for (UIWindow *window in windows) {
+        if (IsOverlayWindow(window) && !window.hidden) {
+            keeper = window;
             break;
         }
     }
+
+    if (!keeper) {
+        return;
+    }
+
+    for (UIWindow *window in windows) {
+        if (IsOverlayWindow(window) && window != keeper) {
+            window.hidden = YES;
+        }
+    }
+
+    if (keeper != self) {
+        self.hidden = YES;
+        [self.dockTimer invalidate];
+    }
+}
+
+- (BOOL)attachToActiveScene {
+    UIWindowScene *scene = [self preferredForegroundScene];
+    if (!scene) {
+        return NO;
+    }
+
+    if (scene.activationState != UISceneActivationStateForegroundActive &&
+        scene.activationState != UISceneActivationStateForegroundInactive) {
+        return NO;
+    }
+
+    for (UIWindow *window in scene.windows) {
+        if (window != self && IsOverlayWindow(window) && !window.hidden) {
+            self.hidden = YES;
+            return NO;
+        }
+    }
+
+    if (self.windowScene != scene) {
+        self.windowScene = scene;
+    }
+
+    [self syncToSceneBounds];
+    return YES;
+}
+
+- (void)scheduleAttachRetry {
+    if (self.attachRetryScheduled || self.attachRetryCount >= 20) {
+        return;
+    }
+
+    self.attachRetryScheduled = YES;
+    self.attachRetryCount += 1;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        FloatingButtonWindow *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.attachRetryScheduled = NO;
+        [strongSelf showButton];
+    });
+}
+
+- (CGRect)currentSceneBounds {
+    if (self.windowScene) {
+        return self.windowScene.coordinateSpace.bounds;
+    }
+    return UIScreen.mainScreen.bounds;
+}
+
+- (void)syncToSceneBounds {
+    CGRect bounds = [self currentSceneBounds];
+    if (CGRectIsEmpty(bounds)) {
+        return;
+    }
+    if (!CGRectEqualToRect(self.frame, bounds)) {
+        self.frame = bounds;
+    }
+    if (self.rootViewController.view && !CGRectEqualToRect(self.rootViewController.view.frame, self.bounds)) {
+        self.rootViewController.view.frame = self.bounds;
+    }
+}
+
+- (UIEdgeInsets)overlaySafeAreaInsets {
+    UIEdgeInsets insets = self.safeAreaInsets;
+    if (UIEdgeInsetsEqualToEdgeInsets(insets, UIEdgeInsetsZero) && self.rootViewController.view) {
+        insets = self.rootViewController.view.safeAreaInsets;
+    }
+    return insets;
+}
+
+- (CGRect)usableBounds {
+    return UIEdgeInsetsInsetRect(self.bounds, [self overlaySafeAreaInsets]);
+}
+
+- (CGPoint)clampedButtonCenter:(CGPoint)center {
+    CGRect usable = [self usableBounds];
+    CGFloat half = kFloatingButtonSize / 2.0;
+    CGFloat minX = CGRectGetMinX(usable) + half;
+    CGFloat maxX = CGRectGetMaxX(usable) - half;
+    CGFloat minY = CGRectGetMinY(usable) + half;
+    CGFloat maxY = CGRectGetMaxY(usable) - half;
+
+    if (maxX < minX) {
+        minX = maxX = CGRectGetMidX(self.bounds);
+    }
+    if (maxY < minY) {
+        minY = maxY = CGRectGetMidY(self.bounds);
+    }
+
+    center.x = MIN(MAX(center.x, minX), maxX);
+    center.y = MIN(MAX(center.y, minY), maxY);
+    return center;
+}
+
+- (void)captureRelativePosition {
+    CGRect usable = [self usableBounds];
+    CGFloat half = kFloatingButtonSize / 2.0;
+    CGFloat minY = CGRectGetMinY(usable) + half;
+    CGFloat maxY = CGRectGetMaxY(usable) - half;
+    CGFloat currentY = self.isDocked ? self.handleView.center.y : self.floatingButton.center.y;
+    CGFloat currentX = self.isDocked ? self.handleView.center.x : self.floatingButton.center.x;
+
+    if (maxY > minY) {
+        self.relativeY = MIN(MAX((currentY - minY) / (maxY - minY), 0.0), 1.0);
+    }
+    self.dockedOnLeft = currentX < CGRectGetMidX(self.bounds);
+}
+
+- (CGFloat)resolvedButtonCenterY {
+    CGRect usable = [self usableBounds];
+    CGFloat half = kFloatingButtonSize / 2.0;
+    CGFloat minY = CGRectGetMinY(usable) + half;
+    CGFloat maxY = CGRectGetMaxY(usable) - half;
+    if (maxY < minY) {
+        return CGRectGetMidY(self.bounds);
+    }
+    return minY + (self.relativeY * (maxY - minY));
+}
+
+- (CGPoint)snappedButtonCenter {
+    CGRect usable = [self usableBounds];
+    CGFloat half = kFloatingButtonSize / 2.0;
+    CGFloat y = [self resolvedButtonCenterY];
+    CGFloat x = self.dockedOnLeft ? (CGRectGetMinX(usable) + half) : (CGRectGetMaxX(usable) - half);
+    return [self clampedButtonCenter:CGPointMake(x, y)];
+}
+
+- (void)layoutHandleForCurrentButton {
+    UIEdgeInsets insets = [self overlaySafeAreaInsets];
+    CGFloat handleX = self.dockedOnLeft ? insets.left : (CGRectGetWidth(self.bounds) - insets.right - kHandleWidth);
+    CGFloat handleY = self.floatingButton.center.y - (kHandleHeight / 2.0);
+    CGFloat minY = insets.top + kOverlayEdgePadding;
+    CGFloat maxY = CGRectGetHeight(self.bounds) - insets.bottom - kHandleHeight - kOverlayEdgePadding;
+    if (maxY < minY) {
+        handleY = (CGRectGetHeight(self.bounds) - kHandleHeight) / 2.0;
+    } else {
+        handleY = MIN(MAX(handleY, minY), maxY);
+    }
+    self.handleView.frame = CGRectMake(handleX, handleY, kHandleWidth, kHandleHeight);
+}
+
+- (void)restoreOverlayPosition {
+    if (self.isDragging) {
+        self.floatingButton.center = [self clampedButtonCenter:self.floatingButton.center];
+        [self layoutHandleForCurrentButton];
+        return;
+    }
+
+    CGPoint snapped = [self snappedButtonCenter];
+    self.floatingButton.center = snapped;
+    [self layoutHandleForCurrentButton];
+
+    if (self.isDocked) {
+        self.floatingButton.hidden = YES;
+        self.floatingButton.alpha = 0;
+        self.handleView.hidden = NO;
+        self.handleView.alpha = 1;
+    } else {
+        self.floatingButton.hidden = NO;
+        self.floatingButton.alpha = 1;
+        self.floatingButton.transform = CGAffineTransformIdentity;
+        self.handleView.hidden = YES;
+        self.handleView.alpha = 0;
+    }
+}
+
+- (BOOL)sceneGeometryDidChange {
+    CGRect bounds = [self currentSceneBounds];
+    UIEdgeInsets insets = [self overlaySafeAreaInsets];
+    BOOL boundsChanged = !CGRectEqualToRect(self.lastSyncedBounds, bounds) || !CGRectEqualToRect(self.frame, bounds);
+    BOOL insetsChanged = !UIEdgeInsetsEqualToEdgeInsets(self.lastSafeAreaInsets, insets);
+    return boundsChanged || insetsChanged;
+}
+
+- (void)handleSceneGeometryChange {
+    BOOL geometryChanged = [self sceneGeometryDidChange];
+    [self syncToSceneBounds];
+    self.lastSyncedBounds = self.bounds;
+    self.lastSafeAreaInsets = [self overlaySafeAreaInsets];
+
+    if (self.hidden) {
+        return;
+    }
+
+    if (geometryChanged && !self.isDragging) {
+        [self cancelOverlayAnimations];
+        [self restoreOverlayPosition];
+    } else if (self.isDragging) {
+        self.floatingButton.center = [self clampedButtonCenter:self.floatingButton.center];
+        [self layoutHandleForCurrentButton];
+    }
+
+    if (geometryChanged) {
+        for (UIView *subview in self.rootViewController.view.subviews) {
+            if ([NSStringFromClass(subview.class) isEqualToString:@"CustomToastView"]) {
+                [subview setNeedsLayout];
+                [subview invalidateIntrinsicContentSize];
+            }
+        }
+    }
+}
+
+- (void)handleSceneLifecycle:(NSNotification *)notification {
+    if (!self.hidden || self.attachRetryCount < 20) {
+        [self showButton];
+    }
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [self handleSceneGeometryChange];
+}
+
+- (void)setupWindow {
+    ImmortalizerOverlayViewController *rootViewController = [[ImmortalizerOverlayViewController alloc] init];
+    rootViewController.overlayWindow = self;
+    rootViewController.view.backgroundColor = [UIColor clearColor];
+
     self.windowLevel = UIWindowLevelAlert + 1;
     self.userInteractionEnabled = YES;
     self.backgroundColor = [UIColor clearColor];
-    self.rootViewController = [[UIViewController alloc] init];
-    self.rootViewController.view.backgroundColor = [UIColor clearColor];
+    self.rootViewController = rootViewController;
     self.hidden = YES;
+
+    [self attachToActiveScene];
 }
 
 - (void)setupButton {
     _floatingButton = [UIButton buttonWithType:UIButtonTypeCustom];
-    _floatingButton.frame = CGRectMake(UIScreen.mainScreen.bounds.size.width - 50 - 30, 200, 50, 50);
+    _floatingButton.frame = CGRectMake(0, 0, kFloatingButtonSize, kFloatingButtonSize);
     _floatingButton.backgroundColor = [UIColor colorWithRed:0.125 green:0.125 blue:0.125 alpha:1.0];
     [self updateButtonColor];
-    _floatingButton.layer.cornerRadius = 25;
+    _floatingButton.layer.cornerRadius = kFloatingButtonSize / 2.0;
     _floatingButton.layer.masksToBounds = YES;
 
     UIImage *icon = [UIImage systemImageNamed:@"hourglass.tophalf.fill"];
@@ -87,11 +455,11 @@ static void vibrateDevice() {
     [_floatingButton addTarget:self action:@selector(buttonTapped) forControlEvents:UIControlEventTouchUpInside];
     
     [self.rootViewController.view addSubview:_floatingButton];
-    [self snapButtonToNearestEdge:_floatingButton];
+    [self restoreOverlayPosition];
 }
 
 - (void)setupHandle {
-    _handleView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 15, 50)];
+    _handleView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, kHandleWidth, kHandleHeight)];
     _handleView.backgroundColor = [UIColor colorWithWhite:0.2 alpha:0.7];
     _handleView.layer.cornerRadius = 6;
     _handleView.layer.masksToBounds = YES;
@@ -115,65 +483,94 @@ static void vibrateDevice() {
     [self.rootViewController.view addSubview:_handleView];
 }
 
-- (void)makeKeyWindow {
-    [super makeKeyWindow];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [UIApplication.sharedApplication.windows.firstObject makeKeyWindow];
-    });
+- (void)cancelOverlayAnimations {
+    self.animationGeneration += 1;
+    [self.floatingButton.layer removeAllAnimations];
+    [self.handleView.layer removeAllAnimations];
+}
+
+- (void)applyDragTranslation:(CGPoint)translation {
+    CGPoint newCenter = CGPointMake(self.dragStartCenter.x + translation.x,
+                                    self.dragStartCenter.y + translation.y);
+    self.floatingButton.center = [self clampedButtonCenter:newCenter];
+}
+
+- (BOOL)isTerminalPanState:(UIGestureRecognizerState)state {
+    return state == UIGestureRecognizerStateEnded ||
+           state == UIGestureRecognizerStateCancelled ||
+           state == UIGestureRecognizerStateFailed;
+}
+
+- (void)finishDrag {
+    self.isDragging = NO;
+    [self snapButtonToNearestEdge:self.floatingButton];
+    [self startDockTimer];
 }
 
 - (void)handlePan:(UIPanGestureRecognizer *)gesture {
-    [self resetDockTimer];
-    
     CGPoint translation = [gesture translationInView:self];
-    
-    [UIView animateWithDuration:0.2 animations:^{
-        gesture.view.center = CGPointMake(gesture.view.center.x + translation.x,
-                                        gesture.view.center.y + translation.y);
-        [gesture setTranslation:CGPointZero inView:self];
-    }];
-    
-    if (gesture.state == UIGestureRecognizerStateEnded) {
-        [self snapButtonToNearestEdge:(UIButton *)gesture.view];
-        [self startDockTimer];
+
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        [self.dockTimer invalidate];
+        [self cancelOverlayAnimations];
+        self.floatingButton.hidden = NO;
+        self.floatingButton.alpha = 1;
+        self.floatingButton.transform = CGAffineTransformIdentity;
+        self.isDragging = YES;
+        self.dragStartCenter = self.floatingButton.center;
+        return;
+    }
+
+    if (gesture.state == UIGestureRecognizerStateChanged) {
+        [self applyDragTranslation:translation];
+        return;
+    }
+
+    if ([self isTerminalPanState:gesture.state]) {
+        [self applyDragTranslation:translation];
+        [self finishDrag];
     }
 }
 
 - (void)handleHandlePan:(UIPanGestureRecognizer *)gesture {
     CGPoint translation = [gesture translationInView:self];
-    
+
     if (gesture.state == UIGestureRecognizerStateBegan) {
-        [self undockButton];
+        [self.dockTimer invalidate];
+        if (self.isDocked) {
+            [self undockButtonAnimated:NO];
+        }
+        self.isDragging = YES;
+        self.dragStartCenter = self.floatingButton.center;
         return;
     }
-    
-    CGPoint newCenter = CGPointMake(gesture.view.center.x + translation.x,
-                                   gesture.view.center.y + translation.y);
-    self.floatingButton.center = newCenter;
-    [gesture setTranslation:CGPointZero inView:self];
-    
-    if (gesture.state == UIGestureRecognizerStateEnded) {
-        [self snapButtonToNearestEdge:self.floatingButton];
-        [self startDockTimer];
+
+    if (gesture.state == UIGestureRecognizerStateChanged) {
+        if (self.isDocked) {
+            [self undockButtonAnimated:NO];
+            self.dragStartCenter = self.floatingButton.center;
+        }
+        [self applyDragTranslation:translation];
+        return;
+    }
+
+    if ([self isTerminalPanState:gesture.state]) {
+        [self applyDragTranslation:translation];
+        [self finishDrag];
     }
 }
 
 - (void)snapButtonToNearestEdge:(UIButton *)button {
-    CGRect buttonFrame = button.frame;
-    CGPoint newCenter = button.center;
-    CGFloat screenWidth = self.bounds.size.width;
-    CGFloat buttonWidth = buttonFrame.size.width;
-    
-    if (newCenter.x < screenWidth / 2) {
-        newCenter.x = buttonWidth / 2;
-    } else {
-        newCenter.x = screenWidth - buttonWidth / 2;
-    }
-    
-    newCenter.y = MAX(buttonFrame.size.height / 2, MIN(self.bounds.size.height - buttonFrame.size.height / 2, newCenter.y));
-    
+    CGPoint currentCenter = button.center;
+    self.dockedOnLeft = currentCenter.x < CGRectGetMidX(self.bounds);
+    [self captureRelativePosition];
+
+    CGPoint newCenter = [self snappedButtonCenter];
     [UIView animateWithDuration:0.3 animations:^{
         button.center = newCenter;
+    } completion:^(BOOL finished) {
+        [self captureRelativePosition];
+        [self layoutHandleForCurrentButton];
     }];
 }
 
@@ -193,59 +590,97 @@ static void vibrateDevice() {
 }
 
 - (void)dockButton {
-    if (self.isDocked) return;
-    
+    if (self.isDocked || self.isDragging) return;
+
+    [self cancelOverlayAnimations];
+    NSUInteger generation = self.animationGeneration;
     self.isDocked = YES;
-    
-    CGRect buttonFrame = self.floatingButton.frame;
-    CGRect handleFrame = self.handleView.frame;
-    
-    BOOL isLeftEdge = self.floatingButton.center.x < self.bounds.size.width / 2;
-    CGFloat handleX = isLeftEdge ? 0 : self.bounds.size.width - handleFrame.size.width;
-    
-    handleFrame.origin = CGPointMake(handleX, buttonFrame.origin.y + (buttonFrame.size.height - handleFrame.size.height)/2);
-    self.handleView.frame = handleFrame;
+    [self captureRelativePosition];
+    [self layoutHandleForCurrentButton];
+    self.handleView.hidden = NO;
+    self.handleView.alpha = 0;
     
     [UIView animateWithDuration:0.3 animations:^{
         self.floatingButton.alpha = 0;
         self.floatingButton.transform = CGAffineTransformMakeScale(0.5, 0.5);
+        self.handleView.alpha = 1;
     } completion:^(BOOL finished) {
+        if (generation != self.animationGeneration || !self.isDocked) {
+            return;
+        }
         self.floatingButton.hidden = YES;
+        self.floatingButton.transform = CGAffineTransformIdentity;
         self.handleView.hidden = NO;
-        
-        [UIView animateWithDuration:0.2 animations:^{
-            self.handleView.alpha = 1;
-        }];
+        self.handleView.alpha = 1;
     }];
 }
 
 - (void)undockButton {
-    if (!self.isDocked) return;
-    
+    [self undockButtonAnimated:YES];
+}
+
+- (void)undockButtonAnimated:(BOOL)animated {
+    if (!self.isDocked && !self.floatingButton.hidden) {
+        return;
+    }
+
+    [self cancelOverlayAnimations];
+    NSUInteger generation = self.animationGeneration;
     self.isDocked = NO;
     self.floatingButton.hidden = NO;
-    
-    BOOL isLeftEdge = self.handleView.frame.origin.x < self.bounds.size.width / 2;
-    CGPoint buttonCenter = self.handleView.center;
-    buttonCenter.x = isLeftEdge ? self.handleView.frame.size.width + self.floatingButton.frame.size.width/2 : 
-                                 self.bounds.size.width - self.handleView.frame.size.width - self.floatingButton.frame.size.width/2;
-    
-    self.floatingButton.center = buttonCenter;
-    
-    [UIView animateWithDuration:0.3 animations:^{
+    self.floatingButton.center = [self snappedButtonCenter];
+    self.handleView.hidden = NO;
+
+    void (^applyUndockedState)(void) = ^{
         self.handleView.alpha = 0;
         self.floatingButton.alpha = 1;
         self.floatingButton.transform = CGAffineTransformIdentity;
-    } completion:^(BOOL finished) {
+    };
+
+    void (^finishUndock)(void) = ^{
+        if (generation != self.animationGeneration || self.isDocked) {
+            return;
+        }
         self.handleView.hidden = YES;
-        [self startDockTimer];
+        self.handleView.alpha = 0;
+        if (!self.isDragging) {
+            [self startDockTimer];
+        }
+    };
+
+    if (!animated) {
+        applyUndockedState();
+        finishUndock();
+        return;
+    }
+    
+    [UIView animateWithDuration:0.3 animations:applyUndockedState completion:^(BOOL finished) {
+        finishUndock();
     }];
 }
 
 - (void)showButton {
+    [self hideDuplicateOverlaysIfNeeded];
+    if ([self anotherOverlayExists]) {
+        self.hidden = YES;
+        return;
+    }
+
+    if (![self attachToActiveScene]) {
+        [self scheduleAttachRetry];
+        return;
+    }
+
+    self.attachRetryCount = 0;
+    [self restoreOverlayPosition];
     self.hidden = NO;
-    [self makeKeyAndVisible];
-    if (!self.isDocked) {
+
+    if (!self.didShowLaunchToast) {
+        self.didShowLaunchToast = YES;
+        [self updateAndShowToast];
+    }
+
+    if (!self.isDocked && !self.dockTimer) {
         [self startDockTimer];
     }
 }
@@ -271,6 +706,10 @@ static void vibrateDevice() {
 }
 
 - (void)buttonTapped {
+    [self resetDockTimer];
+    [self cancelOverlayAnimations];
+    self.floatingButton.transform = CGAffineTransformIdentity;
+
     [UIView animateWithDuration:0.1 animations:^{
         self.floatingButton.transform = CGAffineTransformMakeScale(1.2, 1.2);
         vibrateDevice();
@@ -283,6 +722,7 @@ static void vibrateDevice() {
         notify_post("com.sergy.immortalizerjailed.updateprefs");
         [self updateButtonColor];
         [self updateAndShowToast];
+        [self resetDockTimer];
     }];
 }
 

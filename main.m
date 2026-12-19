@@ -104,8 +104,28 @@ static void hook_setDelegate(id self, SEL _cmd, id<UNUserNotificationCenterDeleg
 
 // MARK: - Setup
 
+static BOOL claimProcessSetup(void) {
+    static const char *kSetupClassName = "ImmortalizerJailedProcessSetup";
+    if (objc_getClass(kSetupClassName)) {
+        return NO;
+    }
+
+    Class setupClass = objc_allocateClassPair([NSObject class], kSetupClassName, 0);
+    if (!setupClass) {
+        return objc_getClass(kSetupClassName) == Nil;
+    }
+
+    objc_registerClassPair(setupClass);
+    return YES;
+}
+
 static void setup() {
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (!claimProcessSetup()) {
+            [[FloatingButtonWindow sharedInstance] showButton];
+            return;
+        }
+
         // 1. Scene Hook
         Class targetClass = objc_getClass("FBSWorkspaceScenesClient");
         SEL originalSelector = @selector(sceneID:updateWithSettingsDiff:transitionContext:completion:);
@@ -139,6 +159,10 @@ static void setup() {
         
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:nil usingBlock:^(NSNotification * _Nonnull note) {
             isPhysicallyInBackground = NO;
+        }];
+
+        [[NSNotificationCenter defaultCenter] addObserverForName:UISceneDidActivateNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification * _Nonnull note) {
+            [[FloatingButtonWindow sharedInstance] showButton];
         }];
 
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, (CFNotificationCallback)prefsChanged, CFSTR("com.sergy.immortalizerjailed.updateprefs"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
